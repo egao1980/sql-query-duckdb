@@ -1,9 +1,9 @@
 (defsystem "sql-query-duckdb"
-  :version "0.1.0"
+  :version "0.2.0"
   :description "sql-query dialect backend — DuckDB (on the PostgreSQL dialect)"
   :author "egao1980"
   :license "MIT"
-  :depends-on ((:version "sql-query" "0.2.2") "sql-query-postgres")
+  :depends-on ((:version "sql-query" "0.2.4") "sql-query-postgres")
   :serial t
   :pathname "src"
   :components ((:file "package")

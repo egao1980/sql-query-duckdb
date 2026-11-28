@@ -206,3 +206,228 @@
           do (%emit-copy-option dialect k v stream ctx)
              (when rest (write-string ", " stream)))
     (write-char #\) stream)))
+
+;;; ---- DuckDB join kinds: ASOF, ASOF LEFT, POSITIONAL, SEMI, ANTI ----
+
+(defmethod join-type-sql ((dialect duckdb-dialect) type)
+  (case type
+    (:asof "ASOF JOIN")
+    (:asof-left "ASOF LEFT JOIN")
+    (:positional "POSITIONAL JOIN")
+    (:semi "SEMI JOIN")
+    (:anti "ANTI JOIN")
+    (otherwise (call-next-method))))
+
+(defun asof-join (table &rest rest)
+  "ASOF JOIN TABLE ON eq-conds AND a.t >= b.t (or USING (k, t)) — each left
+   row takes the closest right row on the inequality."
+  (apply #'make-join :asof table rest))
+
+(defun asof-left-join (table &rest rest)
+  "ASOF LEFT JOIN — as ASOF-JOIN, keeping left rows with no match (NULLs)."
+  (apply #'make-join :asof-left table rest))
+
+(defun positional-join (table &rest rest)
+  "POSITIONAL JOIN TABLE — pairs rows by position (full outer; no ON)."
+  (apply #'make-join :positional table rest))
+
+(defun semi-join (table &rest rest)
+  "SEMI JOIN — left rows that have a match."
+  (apply #'make-join :semi table rest))
+
+(defun anti-join (table &rest rest)
+  "ANTI JOIN — left rows with no match (NULL-safe, unlike NOT IN)."
+  (apply #'make-join :anti table rest))
+
+;;; ---- PIVOT / UNPIVOT ----
+;;;
+;;; Simplified statements (usable alone, in a CTE or as a SUBQUERY):
+;;;   PIVOT src ON col [IN (…)], … USING agg [AS a], … GROUP BY g, …
+;;;   UNPIVOT src ON c, … | (c, …) [AS a], … INTO NAME n VALUE v, …
+;;; SQL-standard FROM items:
+;;;   src PIVOT (agg [AS a], … FOR col IN (…) … GROUP BY g, …)
+;;;   src UNPIVOT [INCLUDE NULLS] (v | (v, …) FOR n IN (c | (c, …) [AS a], …))
+
+(defun %ensure-list (x) (if (listp x) x (list x)))
+
+(defun %emit-list (dialect items stream ctx)
+  (loop for (item . rest) on items
+        do (emit-sql dialect item stream ctx)
+           (when rest (write-string ", " stream))))
+
+(defun %emit-idents (dialect names stream)
+  (loop for (n . rest) on names
+        do (emit-ident dialect n stream)
+           (when rest (write-string ", " stream))))
+
+(defclass pivot-in-node (sql-extension)
+  ((column :initarg :column :reader pivot-in-column)
+   (values :initarg :values :reader pivot-in-values)))
+
+(defun pivot-in (column &rest values)
+  "COLUMN IN (v1, v2, …) — a pivoted column with its value list (an ON item
+   of PIVOT, a FOR item of PIVOT-FROM). VALUES are literals."
+  (make-instance 'pivot-in-node :column (ensure-expr column)
+                                :values (mapcar #'%literal-value values)))
+
+(defmethod emit-sql ((dialect duckdb-dialect) (node pivot-in-node) stream ctx)
+  (emit-sql dialect (pivot-in-column node) stream ctx)
+  (when (pivot-in-values node)
+    (write-string " IN (" stream)
+    (%emit-list dialect (pivot-in-values node) stream ctx)
+    (write-char #\) stream)))
+
+(defun %pivot-item (x)
+  (if (typep x 'sql-node) x (ensure-expr x)))
+
+(defclass pivot-statement (sql-extension sql-statement)
+  ((source :initarg :source :reader pivot-source)
+   (on :initarg :on :reader pivot-on)
+   (using :initarg :using :reader pivot-using)
+   (group-by :initarg :group-by :reader pivot-group-by)))
+
+(defun pivot (source &key on using group-by)
+  "PIVOT SOURCE ON cols USING aggs GROUP BY cols (DuckDB's simplified form).
+   SOURCE: a table name or a SELECT. ON: a column / expression / PIVOT-IN, or
+   a list of them. USING: an aggregate or a list (LABEL one to name it).
+   GROUP-BY: column names. At least one of ON / USING / GROUP-BY.
+   Order or limit the result by selecting FROM (SUBQUERY (PIVOT …))."
+  (unless (or on using group-by)
+    (error 'sql-query-error :message "PIVOT needs at least one of :ON, :USING, :GROUP-BY"))
+  (make-instance 'pivot-statement
+                 :source source
+                 :on (mapcar #'%pivot-item (%ensure-list on))
+                 :using (mapcar #'%pivot-item (%ensure-list using))
+                 :group-by (%ensure-list group-by)))
+
+(defun %emit-source (dialect source stream ctx)
+  (if (typep source 'sql-statement)
+      (progn (write-char #\( stream)
+             (emit-sql dialect source stream ctx)
+             (write-char #\) stream))
+      (emit-from-item dialect source stream ctx)))
+
+(defmethod emit-sql ((dialect duckdb-dialect) (stmt pivot-statement) stream ctx)
+  (write-string "PIVOT " stream)
+  (%emit-source dialect (pivot-source stmt) stream ctx)
+  (when (pivot-on stmt)
+    (write-string " ON " stream)
+    (%emit-list dialect (pivot-on stmt) stream ctx))
+  (when (pivot-using stmt)
+    (write-string " USING " stream)
+    (%emit-list dialect (pivot-using stmt) stream ctx))
+  (when (pivot-group-by stmt)
+    (write-string " GROUP BY " stream)
+    (%emit-idents dialect (pivot-group-by stmt) stream)))
+
+(defclass pivot-from-node (sql-extension)
+  ((source :initarg :source :reader pivot-source)
+   (using :initarg :using :reader pivot-using)
+   (for :initarg :for :reader pivot-for)
+   (group-by :initarg :group-by :reader pivot-group-by)))
+
+(defun pivot-from (source using &key for group-by)
+  "SOURCE PIVOT (USING FOR col IN (…) … GROUP BY …) — the SQL-standard form,
+   a FROM item. USING: aggregate(s); FOR: PIVOT-IN node(s), each with values."
+  (let ((for (%ensure-list for)))
+    (unless (and for (every (lambda (f) (and (typep f 'pivot-in-node) (pivot-in-values f))) for))
+      (error 'sql-query-error
+             :message "PIVOT-FROM :FOR needs PIVOT-IN items with values (FOR col IN (…))"))
+    (make-instance 'pivot-from-node
+                   :source source
+                   :using (mapcar #'%pivot-item (%ensure-list using))
+                   :for for
+                   :group-by (%ensure-list group-by))))
+
+(defmethod emit-sql ((dialect duckdb-dialect) (node pivot-from-node) stream ctx)
+  (%emit-source dialect (pivot-source node) stream ctx)
+  (write-string " PIVOT (" stream)
+  (%emit-list dialect (pivot-using node) stream ctx)
+  (write-string " FOR" stream)
+  (dolist (f (pivot-for node))
+    (write-char #\Space stream)
+    (emit-sql dialect f stream ctx))
+  (when (pivot-group-by node)
+    (write-string " GROUP BY " stream)
+    (%emit-idents dialect (pivot-group-by node) stream))
+  (write-char #\) stream))
+
+(defclass unpivot-set-node (sql-extension)
+  ((columns :initarg :columns :reader unpivot-set-columns)
+   (alias :initarg :alias :reader unpivot-set-alias)))
+
+(defun unpivot-set (columns &optional alias)
+  "(c1, c2, …) [AS alias] — one row of several value columns in UNPIVOT."
+  (make-instance 'unpivot-set-node :columns (mapcar #'ensure-expr columns) :alias alias))
+
+(defmethod emit-sql ((dialect duckdb-dialect) (node unpivot-set-node) stream ctx)
+  (write-char #\( stream)
+  (%emit-list dialect (unpivot-set-columns node) stream ctx)
+  (write-char #\) stream)
+  (when (unpivot-set-alias node)
+    (write-string " AS " stream)
+    (emit-ident dialect (unpivot-set-alias node) stream)))
+
+(defun columns-of (star)
+  "COLUMNS(*[ EXCLUDE …]) — every matching column, e.g. as an UNPIVOT ON item:
+   (columns-of (star :exclude '(:id)))."
+  (sql-func :columns star))
+
+(defclass unpivot-statement (sql-extension sql-statement)
+  ((source :initarg :source :reader unpivot-source)
+   (on :initarg :on :reader unpivot-on)
+   (name :initarg :name :reader unpivot-name)
+   (value :initarg :value :reader unpivot-value)))
+
+(defun unpivot (source &key on (into-name :name) (value :value))
+  "UNPIVOT SOURCE ON cols INTO NAME into-name VALUE value. ON: columns,
+   UNPIVOT-SET groups or COLUMNS-OF; VALUE: a name or a list (one per set column)."
+  (unless on (error 'sql-query-error :message "UNPIVOT needs :ON"))
+  (make-instance 'unpivot-statement
+                 :source source
+                 :on (mapcar #'%pivot-item (%ensure-list on))
+                 :name into-name
+                 :value (%ensure-list value)))
+
+(defmethod emit-sql ((dialect duckdb-dialect) (stmt unpivot-statement) stream ctx)
+  (write-string "UNPIVOT " stream)
+  (%emit-source dialect (unpivot-source stmt) stream ctx)
+  (write-string " ON " stream)
+  (%emit-list dialect (unpivot-on stmt) stream ctx)
+  (write-string " INTO NAME " stream)
+  (emit-ident dialect (unpivot-name stmt) stream)
+  (write-string " VALUE " stream)
+  (%emit-idents dialect (unpivot-value stmt) stream))
+
+(defclass unpivot-from-node (sql-extension)
+  ((source :initarg :source :reader unpivot-source)
+   (value :initarg :value :reader unpivot-value)
+   (name :initarg :name :reader unpivot-name)
+   (in :initarg :in :reader unpivot-in)
+   (include-nulls :initarg :include-nulls :reader unpivot-include-nulls)))
+
+(defun unpivot-from (source value &key for in include-nulls)
+  "SOURCE UNPIVOT [INCLUDE NULLS] (VALUE FOR name IN (cols)) — the SQL-standard
+   form, a FROM item. VALUE: a name or a list of names; IN: columns,
+   UNPIVOT-SET groups or COLUMNS-OF."
+  (unless (and for in)
+    (error 'sql-query-error :message "UNPIVOT-FROM needs :FOR and :IN"))
+  (make-instance 'unpivot-from-node
+                 :source source :value (%ensure-list value) :name for
+                 :in (mapcar #'%pivot-item (%ensure-list in))
+                 :include-nulls include-nulls))
+
+(defmethod emit-sql ((dialect duckdb-dialect) (node unpivot-from-node) stream ctx)
+  (%emit-source dialect (unpivot-source node) stream ctx)
+  (write-string " UNPIVOT " stream)
+  (when (unpivot-include-nulls node) (write-string "INCLUDE NULLS " stream))
+  (write-char #\( stream)
+  (let ((v (unpivot-value node)))
+    (if (rest v)
+        (progn (write-char #\( stream) (%emit-idents dialect v stream) (write-char #\) stream))
+        (emit-ident dialect (first v) stream)))
+  (write-string " FOR " stream)
+  (emit-ident dialect (unpivot-name node) stream)
+  (write-string " IN (" stream)
+  (%emit-list dialect (unpivot-in node) stream ctx)
+  (write-string "))" stream))
