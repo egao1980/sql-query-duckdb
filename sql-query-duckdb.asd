@@ -12,7 +12,8 @@
   :in-order-to ((test-op (test-op "sql-query-duckdb/tests"))))
 
 (defsystem "sql-query-duckdb/tests"
-  :depends-on ("sql-query-duckdb" "sql-backend-duckdb" "rove")
+  :depends-on ("sql-query-duckdb" "sql-backend-duckdb"
+               (:version "rove" "0.15.1") (:version "rove-fixtures" "0.1.2"))
   :pathname "tests"
   :serial t
   :components ((:file "package")
